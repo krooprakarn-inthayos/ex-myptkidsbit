@@ -1,4 +1,17 @@
 /** สีของกล่อง */
+enum TimeKind {
+    //% block="วิ่งตามเส้น"
+    Drive = 0,
+    //% block="เลี้ยว / กลับหัว"
+    Turn = 1,
+    //% block="ถอย / ออกจากช่อง"
+    Back = 2,
+    //% block="คีบ / วาง"
+    Grip = 3,
+    //% block="รวมทั้งหมด"
+    Total = 4
+}
+
 enum BoxColor {
     //% block="ดำ"
     Black = 0,
@@ -12,7 +25,7 @@ enum BoxColor {
  * and its calibration arrays (Color_Line_All / Color_Background_All).
  */
 //% color="#E67E22" icon="" block="ภารกิจส่งด่วน" weight=95
-//% groups='["ภารกิจอัตโนมัติ", "เขียนเส้นทางเอง", "หยุด / ทำต่อ", "นำทาง", "ตั้งค่า"]'
+//% groups='["ภารกิจอัตโนมัติ", "เขียนเส้นทางเอง", "หยุด / ทำต่อ", "วัดเวลา", "นำทาง", "ตั้งค่า"]'
 namespace PTKidsMission {
     // ---- where the robot thinks it is ----
     let curNode = MissionNav.S
@@ -79,6 +92,16 @@ namespace PTKidsMission {
     let prevError = 0
     let lastPos = 1500
 
+    // ---- turn brake: a short counter-spin when the turn reaches the line (0 = off) ----
+    let turnBrakeMs = 0
+
+    // ---- time stats (ms per kind) and sensor reads while driving ----
+    const stat = [0, 0, 0, 0]
+    let statReads = 0
+    let statMoveMs = 0
+
+    function addStat(k: number, t0: number): void { stat[k] += control.millis() - t0 }
+
     // ---- stop button: A pressed while the robot drives stops it at once ----
     let stopRequested = false
     let moving = false            // inside a drive (goTo / mission step)
@@ -99,6 +122,7 @@ namespace PTKidsMission {
     }
 
     function readSensors(): void {
+        statReads++
         pollStop()
         const ch = [ADC_Read.ADC0, ADC_Read.ADC1, ADC_Read.ADC2, ADC_Read.ADC3, ADC_Read.ADC4, ADC_Read.ADC5]
         for (let i = 0; i < 6; i++) {
@@ -268,7 +292,11 @@ namespace PTKidsMission {
             readSensors()
             position()   // keep "which side the line was last seen" fresh for the line follower
             if (centerOnLine()) {
-                if (stopAtEnd) PTKidsBITRobot.motorStop()
+                if (turnBrakeMs > 0) {
+                    PTKidsBITRobot.motorGo(-l, l)   // brake: spin the other way for a moment
+                    basic.pause(turnBrakeMs)
+                }
+                if (stopAtEnd || turnBrakeMs > 0) PTKidsBITRobot.motorStop()
                 return true
             }
             PTKidsBITRobot.motorGo(l, -l)
@@ -559,6 +587,7 @@ namespace PTKidsMission {
         let tn = curNode, th = curHeading   // where the plan says the robot is (for segment lengths)
         for (let i = 0; i < acts.length; i += 2) {
             const op = acts[i], arg = acts[i + 1]
+            const tOp = control.millis()
             let ok = true
             let lens: number[] = []
             if (op == MissionNav.OP_FOLLOW || (op == MissionNav.OP_ARRIVE && arg % 10 != MissionNav.K_YELLOW)) {
@@ -585,6 +614,7 @@ namespace PTKidsMission {
             }
             else if (op == MissionNav.OP_BACK && arg != MissionNav.K_ZONE && boxStopAtCrossing && MissionNav.kind(curNode) == MissionNav.K_BOX) ok = backOntoBoxCrossing()
             else if (op == MissionNav.OP_BACK) ok = arg == MissionNav.K_ZONE ? backOutOfZone(sideTurn && sideCalibrated() && i + 2 < acts.length && acts[i + 2] == MissionNav.OP_TURN) : backToCrossing(uturnBackMs)
+            addStat(op == MissionNav.OP_TURN || op == MissionNav.OP_UTURN ? 1 : (op == MissionNav.OP_BACK || op == MissionNav.OP_EXIT ? 2 : 0), tOp)
             if (!ok || stopRequested) { pendingArm = false; return false }
             if (i == armAt) {
                 // on the crossing just before the colour zone: lower the box during the turn into it
@@ -626,7 +656,9 @@ namespace PTKidsMission {
         goalNode = goal
         if (!missionRunning) { stopRequested = false; swallowUndo = false }
         moving = true
+        const tMove = control.millis()
         const ok = run(acts)
+        statMoveMs += control.millis() - tMove
         moving = false
         if (ok) {
             curNode = goal
@@ -794,6 +826,7 @@ namespace PTKidsMission {
     export function resetSettings(): void {
         runMin = 60; runMax = 100; runKP = 0.046; runKD = 0.25
         retryBackOne = true
+        turnBrakeMs = 0
         crossSpeed = 50; zoneBackSpeed = 65
         fastSpeed = 100; brakeCm = 14
         turnSpeed = 60; turnBlindMs = 125; turnFwdMs = 120
@@ -982,17 +1015,21 @@ namespace PTKidsMission {
     }
     /** close on the box, then lift: the arm rises while the robot already backs away */
     function gripTake(): void {
+        const t0 = control.millis()
         servo(gripServo, gripClose)
         basic.pause(gripHoldMs)
         servo(armServo, armUp)
+        addStat(3, t0)
     }
     /** put the box down and let go; the empty arm lifts while the robot backs out */
     function gripDrop(): void {
+        const t0 = control.millis()
         servo(armServo, armDown)                       // already down when lowered on the last crossing
         if (!lowerArmBeforeZone) basic.pause(SERVO_MS)
         servo(gripServo, gripOpen)
         basic.pause(gripReleaseMs)
         servo(armServo, armUp)
+        addStat(3, t0)
     }
 
     function colorsReady(): boolean {
@@ -1098,6 +1135,7 @@ namespace PTKidsMission {
     export function startAutoMission(): void {
         if (Calibrating || missionRunning) return
         missionRunning = true; stopRequested = false; swallowUndo = false
+        if (doneMask == 0) clearTimeStats()
         autoMission()
         missionRunning = false
         PTKidsBITRobot.motorStop()
@@ -1204,6 +1242,7 @@ namespace PTKidsMission {
     //% block="หยิบกล่อง"
     //% group="เขียนเส้นทางเอง" weight=80
     export function pickBox(): void {
+        const t0 = control.millis()
         if (lastArm != armDown) {
             servoNow(armServo, armDown)
             basic.pause(SERVO_MS)
@@ -1211,6 +1250,7 @@ namespace PTKidsMission {
         servoNow(gripServo, gripClose)
         basic.pause(gripHoldMs)
         servoNow(armServo, armUp)
+        addStat(3, t0)
         const i = curNode - MissionNav.UL
         if (MissionNav.kind(curNode) == MissionNav.K_BOX && i >= 0 && i < 8) MissionNav.setPresentMask(MissionNav.getPresentMask() & ~(1 << i))
     }
@@ -1221,6 +1261,7 @@ namespace PTKidsMission {
     //% block="วางกล่อง"
     //% group="เขียนเส้นทางเอง" weight=70
     export function dropBox(): void {
+        const t0 = control.millis()
         if (lastArm != armDown) {
             servoNow(armServo, armDown)
             basic.pause(SERVO_MS)
@@ -1228,11 +1269,13 @@ namespace PTKidsMission {
         servoNow(gripServo, gripOpen)
         basic.pause(gripReleaseMs)
         servoNow(armServo, armUp)
+        addStat(3, t0)
     }
 
     // ---- trip list: the order the kids write, run like the auto mission (stop on a miss, RETRY resumes) ----
     let tripBox: number[] = []     // box node per trip, in the written order
     let tripWhite: boolean[] = []  // true = to the white zone
+    let statsKept = false
     let retryBackOne = true        // after a miss / stop, resume one trip earlier
     let tripsDoneCount = 0         // trips delivered; = length + 1 once the yellow box is back at START
 
@@ -1269,11 +1312,14 @@ namespace PTKidsMission {
     export function runTrips(): void {
         if (Calibrating || missionRunning) return
         missionRunning = true; stopRequested = false; swallowUndo = false
+        if (tripsDoneCount == 0 && !statsKept) clearTimeStats()
+        statsKept = false
         tripsRun()
         missionRunning = false
         // RETRY: step back one trip, so the trip before the miss is done again too
         const n = tripBox.length
         if (retryBackOne && n > 0 && tripsDoneCount <= n && calibrated()) tripsDoneCount = Math.max(0, tripsDoneCount - 1)
+        statsKept = tripsDoneCount <= n   // stopped mid-round: a RETRY keeps adding to this round's times
         PTKidsBITRobot.motorStop()
     }
 
@@ -1317,6 +1363,7 @@ namespace PTKidsMission {
     //% group="เขียนเส้นทางเอง" weight=96
     export function resetTrips(): void {
         tripsDoneCount = 0
+        statsKept = false
     }
 
     /** จำนวนเที่ยวที่ส่งกล่องเสร็จแล้ว (ไม่นับกล่องเหลือง) */
@@ -1404,6 +1451,53 @@ namespace PTKidsMission {
     //% blockHidden=true
     export function clearBoxColors(): void {
         for (let i = 0; i < 8; i++) boxColor[i] = -1
+    }
+
+    // ================= วัดเวลา =================
+
+    /**
+     * เบรกตอนจบการเลี้ยว: เมื่อหมุนถึงเส้น หุ่นหมุนกลับทางสั้น ๆ ตามเวลานี้ แล้วหยุด (หุ่นไม่ไถลเลยเส้น)
+     * 0 = ปิด (ค่าเริ่มต้น) · ลอง 20–40 ms แล้วค่อยเพิ่มความเร็วเลี้ยว
+     */
+    //% block="เบรกตอนจบการเลี้ยว $ms ms"
+    //% ms.defl=30 ms.min=0 ms.max=100
+    //% group="วัดเวลา" weight=50
+    export function setTurnBrake(ms: number): void {
+        turnBrakeMs = Math.max(0, Math.min(100, ms))
+    }
+
+    /** เวลาที่หุ่นใช้ (วินาที ทศนิยม 1 ตำแหน่ง) นับตั้งแต่เริ่มรอบ รวมรอบ RETRY */
+    //% block="เวลาที่ใช้กับ $kind (วินาที)"
+    //% group="วัดเวลา" weight=49
+    export function timeStat(kind: TimeKind): number {
+        let ms = 0
+        if (kind == TimeKind.Total) for (let i = 0; i < 4; i++) ms += stat[i]
+        else ms = stat[kind]
+        return Math.round(ms / 100) / 10
+    }
+
+    /** หุ่นอ่านเซนเซอร์ได้กี่ครั้งต่อวินาทีตอนวิ่ง (ยิ่งมากยิ่งเห็นเส้นทัน) */
+    //% block="อ่านเซนเซอร์ได้ครั้งต่อวินาที"
+    //% group="วัดเวลา" weight=48
+    export function sensorReadsPerSecond(): number {
+        if (statMoveMs <= 0) return 0
+        return Math.round(statReads * 1000 / statMoveMs)
+    }
+
+    /** แสดงสถิติบนจอทีละค่า: R วิ่ง · T เลี้ยว · B ถอย · G คีบ (วินาที) · L อ่านเซนเซอร์ครั้ง/วินาที */
+    //% block="แสดงสถิติเวลาบนจอ"
+    //% group="วัดเวลา" weight=47
+    export function showTimeStats(): void {
+        basic.showString("R" + timeStat(TimeKind.Drive) + " T" + timeStat(TimeKind.Turn) + " B" + timeStat(TimeKind.Back) + " G" + timeStat(TimeKind.Grip) + " L" + sensorReadsPerSecond())
+    }
+
+    /** ล้างสถิติเวลา (หุ่นล้างเองตอนเริ่มรอบใหม่) */
+    //% block="ล้างสถิติเวลา"
+    //% group="วัดเวลา" weight=46
+    export function clearTimeStats(): void {
+        for (let i = 0; i < 4; i++) stat[i] = 0
+        statReads = 0
+        statMoveMs = 0
     }
 
     //% blockHidden=true
